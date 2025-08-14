@@ -1,0 +1,23 @@
+{
+  "devices": {
+    "D0:05:85:C6:5B:6A": {
+      "address": "D0:05:85:C6:5B:6A",
+      "alias": "D0:05:85:C6:5B:6A",
+      "last_name": "Govee_H617A_5B6A",
+      "model": "H617A"
+    },
+    "D2:21:C1:06:32:66": {
+      "address": "D2:21:C1:06:32:66",
+      "alias": "D2:21:C1:06:32:66",
+      "last_name": "Govee_H617A_3266",
+      "model": "H617A"
+    },
+    "D6:7D:85:86:56:31": {
+      "address": "D6:7D:85:86:56:31",
+      "alias": "D6:7D:85:86:56:31",
+      "last_name": "Govee_H6076_5631",
+      "model": "H6076"
+    }
+  },
+  "version": 1
+}
