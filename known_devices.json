@@ -1,20 +1,20 @@
 {
   "devices": {
-    "D0:05:85:C6:5B:6A": {
+    "bed": {
       "address": "D0:05:85:C6:5B:6A",
-      "alias": "D0:05:85:C6:5B:6A",
+      "alias": "bed",
       "last_name": "Govee_H617A_5B6A",
       "model": "H617A"
     },
-    "D2:21:C1:06:32:66": {
+    "kitchen": {
       "address": "D2:21:C1:06:32:66",
-      "alias": "D2:21:C1:06:32:66",
+      "alias": "kitchen",
       "last_name": "Govee_H617A_3266",
       "model": "H617A"
     },
-    "D6:7D:85:86:56:31": {
+    "mood": {
       "address": "D6:7D:85:86:56:31",
-      "alias": "D6:7D:85:86:56:31",
+      "alias": "mood",
       "last_name": "Govee_H6076_5631",
       "model": "H6076"
     }
