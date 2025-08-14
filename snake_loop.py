@@ -1,5 +1,6 @@
 import asyncio
 import goveelights as gl
+from tqdm import tqdm
 
 async def main():
     lights = await gl.discover()
@@ -7,7 +8,8 @@ async def main():
     to_debug = "kitchen"
     dbglight = lights[to_debug]
 
-    for i in range(50):
+    print("Connected")
+    for i in tqdm(range(50)):
         which = i % dbglight.num_segments
         nbefore = max(0, which-1)
         nafter = max(0, dbglight.num_segments - 1 - nbefore)

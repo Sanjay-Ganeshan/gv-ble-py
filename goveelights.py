@@ -187,6 +187,66 @@ def _frame_segments_brightness(level_0_100: int, seg_indices: Iterable[int]) -> 
     assert len(payload) == 19
     return _frame_20(bytes(payload))
 
+# --- Helpers for fast multi-frame writes and building frames ---
+
+async def _send_many_fast(self, frames: list[bytes]) -> None:
+    """
+    Push a burst of frames as fast as the stack allows.
+    Try write-without-response; if the platform/char rejects it, fall back to response=True.
+    """
+    await self._ensure_connected()
+    assert self._client and self._ctrl_char
+
+    try:
+        for fr in frames:
+            # Fast path: no response/ACK per frame
+            await self._client.write_gatt_char(self._ctrl_char, fr, response=False)
+        return
+    except Exception:
+        # Some stacks/characteristics don't allow WNR; degrade gracefully.
+        for fr in frames:
+            await self._client.write_gatt_char(self._ctrl_char, fr, response=True)
+
+
+def _build_segment_frames_from_specs(
+    segments: list[SegmentSpec],
+) -> list[bytes]:
+    """
+    Build the minimal set of frames for the given segment specs:
+      - Color-by-group frames (0x33 0x05 0x15 0x01 ...)
+      - Brightness-by-group frames (0x33 0x05 0x15 0x02 ...)
+      - OFF segments painted black (some FW ignore per-seg bri=0)
+    """
+    color_groups: dict[bytes, list[int]] = {}
+    bright_groups: dict[int, list[int]] = {}
+    off_indices: list[int] = []
+
+    for idx, spec in enumerate(segments, start=1):
+        if spec is None:
+            off_indices.append(idx)
+            continue
+        rgb = spec.rgb_bytes()
+        bri = spec.brightness_0_100()
+        color_groups.setdefault(rgb, []).append(idx)
+        bright_groups.setdefault(bri, []).append(idx)
+
+    frames: list[bytes] = []
+    # Colors first (device expects color->level order for best results)
+    for rgb, idxs in color_groups.items():
+        frames.append(_frame_segments_color_rgb_bytes(rgb, idxs))
+    # Then levels per group
+    for bri, idxs in bright_groups.items():
+        frames.append(_frame_segments_brightness(bri, idxs))
+    # Finally ensure OFF segments are visually dark
+    if off_indices:
+        frames.append(_frame_segments_color_rgb_bytes(b"\x00\x00\x00", off_indices))
+
+    return frames
+
+
+
+
+
 # =============================
 # Public device class
 # =============================
@@ -261,38 +321,20 @@ class GoveeLight:
 
     async def set_segments(self, segments: list[SegmentSpec], delay: float = 0.0) -> None:
         """
-        Set per-segment COLOR using RGBA (0..1). None = off (brightness 0).
-        We minimize frames by grouping segments:
-          - one color frame per unique (R,G,B),
-          - one brightness frame per unique A,
-          - plus a final brightness=0 frame for off segments.
+        Per-segment RGBA (0..1). None = off.
+        Sends a minimal burst of frames using write-without-response for near-instant updates.
         """
         expected = self.num_segments
         assert len(segments) == expected, f"Expected {expected} segments, got {len(segments)}"
 
-        color_groups: dict[bytes, list[int]] = {}  # rgb -> indices (1-based)
-        bright_groups: dict[int, list[int]] = {}   # 0..100 -> indices
-        off_indices: list[int] = []
+        frames = _build_segment_frames_from_specs(segments)
+        await _send_many_fast(self, frames)
 
-        for idx, spec in enumerate(segments, start=1):
-            if spec is None:
-                off_indices.append(idx)
-                continue
-            rgb = spec.rgb_bytes()
-            bri = spec.brightness_0_100()
-            color_groups.setdefault(rgb, []).append(idx)
-            bright_groups.setdefault(bri, []).append(idx)
-
-        for rgb, idxs in color_groups.items():
-            await self._send(_frame_segments_color_rgb_bytes(rgb, idxs))
-        for bri, idxs in bright_groups.items():
-            await self._send(_frame_segments_brightness(bri, idxs))
-        # Some firmwares ignore per-segment brightness=0; black color reliably turns them off.
-        if off_indices:
-            await self._send(_frame_segments_color_rgb_bytes(b"\x00\x00\x00", off_indices))
+        if delay > 0:
+            await asyncio.sleep(delay)
 
 
-        if delay > 0: await asyncio.sleep(delay)
+
 
     async def test_lights(self, delay: float = 0.0) -> None:
         await self.on(delay=delay)
