@@ -28,10 +28,7 @@ def _norm_db(db: float, min_db: float = MIN_DB, max_db: float = MAX_DB) -> float
 class MicLevelStream:
     """
     Capture mic frames and produce a smoothed 0..1 level.
-    Usage:
-        stream = MicLevelStream()
-        async for lvl in stream.levels():
-            print(lvl)
+    Thread-safe: audio callback posts into the event loop via call_soon_threadsafe.
     """
     def __init__(self, samplerate: int = SAMPLE_RATE, frame_ms: int = FRAME_MS, smoothing: float = SMOOTHING) -> None:
         self.samplerate = samplerate
@@ -40,8 +37,24 @@ class MicLevelStream:
         self.blocksize = int(samplerate * frame_ms / 1000)
         self._ema = 0.0
         self._closed = False
-        self._q: asyncio.Queue[float] = asyncio.Queue(maxsize=4)
+        self._q: asyncio.Queue[float] = asyncio.Queue(maxsize=2)  # tiny buffer; drop if busy
         self._stream: Optional[sd.InputStream] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _enqueue_from_callback(self, value: float) -> None:
+        # Runs in the event loop (scheduled thread-safely)
+        try:
+            self._q.put_nowait(value)
+        except asyncio.QueueFull:
+            # If full, drop the stale item and insert the latest
+            try:
+                _ = self._q.get_nowait()
+            except Exception:
+                pass
+            try:
+                self._q.put_nowait(value)
+            except Exception:
+                pass
 
     def _on_audio(self, indata, frames, time, status):
         if self._closed:
@@ -49,12 +62,12 @@ class MicLevelStream:
         x = np.mean(indata.astype(np.float32), axis=1, dtype=np.float32)
         lvl = _norm_db(_rms_dbfs(x))
         self._ema = self.smoothing * self._ema + (1 - self.smoothing) * lvl
-        try:
-            self._q.put_nowait(self._ema)
-        except asyncio.QueueFull:
-            pass
+        if self._loop is not None:
+            # Post into asyncio loop thread-safely
+            self._loop.call_soon_threadsafe(self._enqueue_from_callback, self._ema)
 
     async def __aenter__(self):
+        self._loop = asyncio.get_running_loop()
         self._stream = sd.InputStream(
             samplerate=self.samplerate,
             channels=1,
@@ -72,16 +85,11 @@ class MicLevelStream:
                 self._stream.__exit__(exc_type, exc, tb)
             finally:
                 self._stream = None
+        self._loop = None
 
     async def levels(self) -> AsyncIterator[float]:
-        """Async iterator yielding smoothed 0..1 scalar levels."""
-        try:
-            while True:
-                yield await asyncio.wait_for(self._q.get(), timeout=1.0)
-        except asyncio.TimeoutError:
-            # idle timeout; keep running
-            async for x in self.levels():
-                yield x
+        while True:
+            yield await self._q.get()
 
 # ---- simple CLI demo ----
 async def _demo() -> None:

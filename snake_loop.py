@@ -3,7 +3,7 @@ import goveelights as gl
 from tqdm import tqdm
 
 async def main():
-    lights = await gl.discover()
+    lights = await gl.rediscover()
     to_debug = "kitchen"
     dbglight = lights[to_debug]
 

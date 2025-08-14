@@ -187,26 +187,6 @@ def _frame_segments_brightness(level_0_100: int, seg_indices: Iterable[int]) -> 
     assert len(payload) == 19
     return _frame_20(bytes(payload))
 
-# --- Helpers for fast multi-frame writes and building frames ---
-
-async def _send_many_fast(self, frames: list[bytes]) -> None:
-    """
-    Push a burst of frames as fast as the stack allows.
-    Try write-without-response; if the platform/char rejects it, fall back to response=True.
-    """
-    await self._ensure_connected()
-    assert self._client and self._ctrl_char
-
-    try:
-        for fr in frames:
-            # Fast path: no response/ACK per frame
-            await self._client.write_gatt_char(self._ctrl_char, fr, response=False)
-        return
-    except Exception:
-        # Some stacks/characteristics don't allow WNR; degrade gracefully.
-        for fr in frames:
-            await self._client.write_gatt_char(self._ctrl_char, fr, response=True)
-
 
 def _build_segment_frames_from_specs(
     segments: list[SegmentSpec],
@@ -268,12 +248,26 @@ class GoveeLight:
     async def _ensure_connected(self) -> None:
         if self._client and self._client.is_connected and self._ctrl_char:
             return
-        self._client = BleakClient(self.device)
+
+        # If our BLEDevice came from rediscover(), it has no WinRT details.
+        # On Windows, BleakClient(BLEDevice-without-adv) crashes.
+        target = self.device if getattr(self.device, "details", None) else self.address
+
+        self._client = BleakClient(target)
         await self._client.connect()
         if not self._client.is_connected:
             raise RuntimeError(f"Failed to connect to {self.address}")
 
-        svcs = self._client.services  # bleak >=0.22
+        # Services: on some Bleak versions, .services may be empty until explicitly fetched.
+        svcs = getattr(self._client, "services", None)
+        if not svcs or len(list(svcs)) == 0:
+            try:
+                svcs = await self._client.get_services()  # works on >=0.22
+            except AttributeError:
+                # Very old Bleak: force a read by touching services again
+                svcs = self._client.services
+
+        # Resolve control characteristic (…2b11/…2b12)
         ctrl = None
         for svc in svcs:
             if _VENDOR_PREFIX in svc.uuid.lower():
@@ -284,7 +278,7 @@ class GoveeLight:
             if ctrl:
                 break
         if not ctrl:
-            # Broad sweep
+            # Broad sweep as fallback in case vendor service UUID differs
             for svc in svcs:
                 for ch in svc.characteristics:
                     if ch.uuid.lower() in _CTRL_UUIDS:
@@ -294,7 +288,9 @@ class GoveeLight:
                     break
         if not ctrl:
             raise RuntimeError("Control characteristic not found (…2b11/…2b12)")
+
         self._ctrl_char = ctrl
+
 
     async def _send(self, frame: bytes) -> None:
         await self._ensure_connected()
@@ -328,10 +324,28 @@ class GoveeLight:
         assert len(segments) == expected, f"Expected {expected} segments, got {len(segments)}"
 
         frames = _build_segment_frames_from_specs(segments)
-        await _send_many_fast(self, frames)
+        await self._send_many_fast(frames)
 
         if delay > 0:
             await asyncio.sleep(delay)
+        
+    async def _send_many_fast(self, frames: list[bytes]) -> None:
+        """
+        Push a burst of frames as fast as the stack allows.
+        Try write-without-response; if the platform/char rejects it, fall back to response=True.
+        """
+        await self._ensure_connected()
+        assert self._client and self._ctrl_char
+
+        try:
+            for fr in frames:
+                # Fast path: no response/ACK per frame
+                await self._client.write_gatt_char(self._ctrl_char, fr, response=False)
+            return
+        except Exception:
+            # Some stacks/characteristics don't allow WNR; degrade gracefully.
+            for fr in frames:
+                await self._client.write_gatt_char(self._ctrl_char, fr, response=True)
 
 
 

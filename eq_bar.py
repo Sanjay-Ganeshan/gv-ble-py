@@ -2,34 +2,36 @@
 from __future__ import annotations
 
 import sys
+import time
 import asyncio
-import random
 from typing import List, Optional, Tuple
 
 import goveelights as gl
+from levels_mic import MicLevelStream
 
-# ---- Windows event loop fix for Bleak/WinRT ----
+# ---- Windows event loop: Bleak expects Proactor (default). Force it explicitly.
 if sys.platform.startswith("win"):
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    try:
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    except Exception:
+        pass
 
 # ---- Layout tuning ----
-KITCHEN_VERTICAL_LEN = 3        # how many kitchen segments form the left vertical leg
-UPDATE_HZ = 10                  # refresh rate
-BACKGROUND_OFF = True           # unlit segments are None; set False for a dim background
-
+VERTICAL_LEN = 5       # number of vertical segments per light (bottom->top)
+UPDATE_HZ = 15         # cap BLE update rate
+BACKGROUND_OFF = True  # unlit segments are None
 
 # ---------- Color mapping (0..1 floats) ----------
 def lerp(a: float, b: float, t: float) -> float:
+    t = max(0.0, min(1.0, t))
     return a + (b - a) * t
 
 def lerp_color(c1: Tuple[float,float,float], c2: Tuple[float,float,float], t: float) -> Tuple[float,float,float]:
-    t = max(0.0, min(1.0, t))
     return (lerp(c1[0], c2[0], t),
             lerp(c1[1], c2[1], t),
             lerp(c1[2], c2[2], t))
 
 def level_to_color(level01: float) -> Tuple[float,float,float]:
-    # green -> yellow -> red
     g = (0/255.0, 220/255.0, 60/255.0)
     y = (255/255.0, 200/255.0, 0/255.0)
     r = (255/255.0, 50/255.0, 30/255.0)
@@ -37,88 +39,40 @@ def level_to_color(level01: float) -> Tuple[float,float,float]:
         return lerp_color(g, y, level01/0.5)
     return lerp_color(y, r, (level01-0.5)/0.5)
 
-def level_to_segment(level01: float) -> Optional[gl.ColorRGBA]:
-    """Map a 0..1 level to ColorRGBA or None if off."""
-    level01 = max(0.0, min(1.0, level01))
-    if level01 <= 0.02 and BACKGROUND_OFF:
+def segment_color_for_level(level01: float) -> Optional[gl.ColorRGBA]:
+    x = max(0.0, min(1.0, level01))
+    if x <= 0.02 and BACKGROUND_OFF:
         return None
-    r, g, b = level_to_color(level01)
-    a = 0.2 + 0.8 * level01  # brightness 0.2..1.0
+    r, g, b = level_to_color(x)
+    a = 0.20 + 0.80 * x
     return gl.ColorRGBA(r, g, b, a)
 
+# ---------- Vertical bar builder ----------
+def build_vertical_bar(level01: float, vlen: int) -> List[Optional[gl.ColorRGBA]]:
+    lvl = max(0.0, min(1.0, level01))
+    f = lvl * vlen
+    full = int(f)
+    frac = f - full
 
-# ---------- Path ordering ----------
-def kitchen_order(n: int, vertical_len: int) -> List[int]:
-    v = max(0, min(n, vertical_len))
-    # vertical bottom->top, then horizontal left->right
-    return list(range(v, 0, -1)) + list(range(v+1, n+1))
-
-def mood_order(n: int) -> List[int]:
-    # top->bottom
-    return list(range(1, n+1))
-
-
-# ---------- Schema helpers ----------
-def random_levels(total: int, prev: Optional[List[float]] = None) -> List[float]:
-    """
-    Simple pleasant noise: decay + random kicks.
-    """
-    decay = 0.85
-    kick_prob = 0.15
-    kick_size = 0.8
-
-    if prev is None:
-        prev = [0.0] * total
-
-    out: List[float] = []
-    for v in prev:
-        v *= decay
-        if random.random() < kick_prob:
-            v = max(v, random.random() * kick_size)
-        out.append(max(0.0, min(1.0, v)))
-    return out
-
-def levels_to_light_segments(
-    levels: List[float],
-    kitchen_n: int,
-    mood_n: int,
-) -> Tuple[List[Optional[gl.ColorRGBA]], List[Optional[gl.ColorRGBA]]]:
-    """
-    Convert extended-bar levels[] into per-light segment specs following our path order.
-    """
-    assert len(levels) == kitchen_n + mood_n
-    k_levels = levels[:kitchen_n]
-    m_levels = levels[kitchen_n:]
-
-    # Allocate empty specs
-    k_segs: List[Optional[gl.ColorRGBA]] = [None] * kitchen_n
-    m_segs: List[Optional[gl.ColorRGBA]] = [None] * mood_n
-
-    # Place kitchen per its permutation
-    for i, seg_idx in enumerate(kitchen_order(kitchen_n, KITCHEN_VERTICAL_LEN)):
-        lvl = k_levels[i]
-        mapped = level_to_segment(lvl)
-        if mapped is None and not BACKGROUND_OFF:
-            mapped = gl.ColorRGBA(1.0, 1.0, 1.0, 0.05)
-        k_segs[seg_idx - 1] = mapped
-
-    # Place mood per its permutation
-    for i, seg_idx in enumerate(mood_order(mood_n)):
-        lvl = m_levels[i]
-        mapped = level_to_segment(lvl)
-        if mapped is None and not BACKGROUND_OFF:
-            mapped = gl.ColorRGBA(1.0, 1.0, 1.0, 0.05)
-        m_segs[seg_idx - 1] = mapped
-
-    return k_segs, m_segs
-
+    bar: List[Optional[gl.ColorRGBA]] = []
+    for i in range(vlen):
+        if i < full:
+            c = segment_color_for_level(1.0) or (None if BACKGROUND_OFF else gl.ColorRGBA(1,1,1,0.05))
+            bar.append(c)
+        elif i == full and frac > 0:
+            r, g, b = level_to_color(lvl)
+            a = 0.20 + 0.80 * frac
+            bar.append(gl.ColorRGBA(r, g, b, a))
+        else:
+            bar.append(None if BACKGROUND_OFF else gl.ColorRGBA(1.0, 1.0, 1.0, 0.05))
+    return bar
 
 # ---------- Main loop ----------
 async def main() -> None:
-    print("Rebuilding lights from cache (rediscover)…")
-    lights = await gl.discover()
+    # Only rediscover (avoid scanning while mic is active)
+    lights = await gl.rediscover()
     if not lights:
-        print("No saved devices. Run a discovery pass first in a separate script.")
+        print("No saved devices. Run a discovery pass in a separate script first.")
         return
 
     needed = ("kitchen", "mood")
@@ -133,30 +87,50 @@ async def main() -> None:
     print(f"Using kitchen [{kitchen.address}] segs={kitchen.num_segments}")
     print(f"Using mood    [{mood.address}] segs={mood.num_segments}")
 
-    # Clear any residuals to a known state: all segments off
-    k_zero = [None] * kitchen.num_segments
-    m_zero = [None] * mood.num_segments
+    vk = min(VERTICAL_LEN, kitchen.num_segments)
+    vm = min(VERTICAL_LEN, mood.num_segments)
+
+    # Bottom->top indices for each light's vertical “column”
+    # Adjust these if your physical mapping differs.
+    kitchen_vertical_idx = [i for i in range(1, vk + 1)]         # 1..vk bottom->top
+    mood_vertical_idx    = [i for i in range(1, vm + 1)]         # 1..vm bottom->top
+
     await asyncio.gather(kitchen.on(), mood.on())
-    await asyncio.gather(kitchen.set_segments(k_zero), mood.set_segments(m_zero))
+    await asyncio.gather(
+        kitchen.set_segments([None] * kitchen.num_segments),
+        mood.set_segments([None] * mood.num_segments),
+    )
 
-    total = kitchen.num_segments + mood.num_segments
-    prev: List[float] = [0.0] * total
+    min_dt = 1.0 / UPDATE_HZ
+    last_send = 0.0
 
-    interval = 1.0 / UPDATE_HZ
+    print("Mic-reactive parallel vertical bars (5 seg each). Ctrl+C to stop.")
     try:
-        while True:
-            levels = random_levels(total, prev)
-            k_segs, m_segs = levels_to_light_segments(levels, kitchen.num_segments, mood.num_segments)
+        async with MicLevelStream() as mic:
+            async for lvl in mic.levels():
+                now = time.perf_counter()
+                if now - last_send < min_dt:
+                    continue
+                last_send = now
 
-            # send in parallel
-            await asyncio.gather(
-                kitchen.set_segments(k_segs),
-                mood.set_segments(m_segs),
-            )
-            prev = levels
-            await asyncio.sleep(interval)
+                bar_k = build_vertical_bar(lvl, vk)  # [bottom..top]
+                bar_m = build_vertical_bar(lvl, vm)
+
+                segs_k: List[Optional[gl.ColorRGBA]] = [None] * kitchen.num_segments
+                segs_m: List[Optional[gl.ColorRGBA]] = [None] * mood.num_segments
+
+                for pos, seg_idx in enumerate(kitchen_vertical_idx):
+                    segs_k[seg_idx - 1] = bar_k[pos]
+                for pos, seg_idx in enumerate(mood_vertical_idx):
+                    segs_m[seg_idx - 1] = bar_m[pos]
+
+                await asyncio.gather(
+                    kitchen.set_segments(segs_k),
+                    mood.set_segments(segs_m),
+                )
     except KeyboardInterrupt:
         print("\nStopping…")
+    finally:
         await asyncio.gather(kitchen.off(), mood.off())
 
 if __name__ == "__main__":
