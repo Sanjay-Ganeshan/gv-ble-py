@@ -315,13 +315,17 @@ class GoveeLight:
         await self._send(_frame_brightness_global(color.brightness_0_100()))
         if delay > 0: await asyncio.sleep(delay)
 
-    async def set_segments(self, segments: list[SegmentSpec], delay: float = 0.0) -> None:
+    async def set_segments(self, segments: list[SegmentSpec], offset: int = 0, delay: float = 0.0) -> None:
         """
         Per-segment RGBA (0..1). None = off.
         Sends a minimal burst of frames using write-without-response for near-instant updates.
         """
         expected = self.num_segments
-        assert len(segments) == expected, f"Expected {expected} segments, got {len(segments)}"
+        #assert len(segments) == expected, f"Expected {expected} segments, got {len(segments)}"
+        if len(segments) < expected:
+            segments = segments + [None] * (expected - len(segments))
+        if offset > 0:
+            segments = [None] * offset + segments
 
         frames = _build_segment_frames_from_specs(segments)
         await self._send_many_fast(frames)

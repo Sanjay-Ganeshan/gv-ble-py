@@ -13,8 +13,7 @@ async def main():
 
     for i in tqdm(range(50)):
         which = i % n                   # 0..n-1
-        segs = [None] * which + [red] + [None] * (n - which - 1)
-        await dbglight.set_segments(segs, 1.0)
+        await dbglight.set_segments([red], offset=which, delay=1.0)
 
 if __name__ == "__main__":
     asyncio.run(main())
