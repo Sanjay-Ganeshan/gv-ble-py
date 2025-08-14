@@ -18,29 +18,33 @@ UPDATE_HZ = 10                  # refresh rate
 BACKGROUND_OFF = True           # unlit segments are None; set False for a dim background
 
 
-# ---------- Color mapping ----------
+# ---------- Color mapping (0..1 floats) ----------
 def lerp(a: float, b: float, t: float) -> float:
     return a + (b - a) * t
 
-def lerp_color(c1: Tuple[int,int,int], c2: Tuple[int,int,int], t: float) -> Tuple[int,int,int]:
+def lerp_color(c1: Tuple[float,float,float], c2: Tuple[float,float,float], t: float) -> Tuple[float,float,float]:
     t = max(0.0, min(1.0, t))
-    return (int(lerp(c1[0], c2[0], t)),
-            int(lerp(c1[1], c2[1], t)),
-            int(lerp(c1[2], c2[2], t)))
+    return (lerp(c1[0], c2[0], t),
+            lerp(c1[1], c2[1], t),
+            lerp(c1[2], c2[2], t))
 
-def level_to_color(level01: float) -> Tuple[int,int,int]:
+def level_to_color(level01: float) -> Tuple[float,float,float]:
     # green -> yellow -> red
+    g = (0/255.0, 220/255.0, 60/255.0)
+    y = (255/255.0, 200/255.0, 0/255.0)
+    r = (255/255.0, 50/255.0, 30/255.0)
     if level01 <= 0.5:
-        return lerp_color((0,220,60), (255,200,0), level01/0.5)
-    return lerp_color((255,200,0), (255,50,30), (level01-0.5)/0.5)
+        return lerp_color(g, y, level01/0.5)
+    return lerp_color(y, r, (level01-0.5)/0.5)
 
-def level_to_segment(level01: float) -> Optional[Tuple[gl.Color, int]]:
-    """Map a 0..1 level to (Color, brightness) or None if off."""
+def level_to_segment(level01: float) -> Optional[gl.ColorRGBA]:
+    """Map a 0..1 level to ColorRGBA or None if off."""
+    level01 = max(0.0, min(1.0, level01))
     if level01 <= 0.02 and BACKGROUND_OFF:
         return None
-    c = level_to_color(level01)
-    b = int(round(20 + 80 * max(0.0, min(1.0, level01))))  # 20..100
-    return (gl.Color(*c), b)
+    r, g, b = level_to_color(level01)
+    a = 0.2 + 0.8 * level01  # brightness 0.2..1.0
+    return gl.ColorRGBA(r, g, b, a)
 
 
 # ---------- Path ordering ----------
@@ -78,7 +82,7 @@ def levels_to_light_segments(
     levels: List[float],
     kitchen_n: int,
     mood_n: int,
-) -> Tuple[List[Optional[Tuple[gl.Color,int]]], List[Optional[Tuple[gl.Color,int]]]]:
+) -> Tuple[List[Optional[gl.ColorRGBA]], List[Optional[gl.ColorRGBA]]]:
     """
     Convert extended-bar levels[] into per-light segment specs following our path order.
     """
@@ -87,15 +91,15 @@ def levels_to_light_segments(
     m_levels = levels[kitchen_n:]
 
     # Allocate empty specs
-    k_segs: List[Optional[Tuple[gl.Color,int]]] = [None] * kitchen_n
-    m_segs: List[Optional[Tuple[gl.Color,int]]] = [None] * mood_n
+    k_segs: List[Optional[gl.ColorRGBA]] = [None] * kitchen_n
+    m_segs: List[Optional[gl.ColorRGBA]] = [None] * mood_n
 
     # Place kitchen per its permutation
     for i, seg_idx in enumerate(kitchen_order(kitchen_n, KITCHEN_VERTICAL_LEN)):
         lvl = k_levels[i]
         mapped = level_to_segment(lvl)
         if mapped is None and not BACKGROUND_OFF:
-            mapped = (gl.Color(10,10,10), 5)
+            mapped = gl.ColorRGBA(1.0, 1.0, 1.0, 0.05)
         k_segs[seg_idx - 1] = mapped
 
     # Place mood per its permutation
@@ -103,7 +107,7 @@ def levels_to_light_segments(
         lvl = m_levels[i]
         mapped = level_to_segment(lvl)
         if mapped is None and not BACKGROUND_OFF:
-            mapped = (gl.Color(10,10,10), 5)
+            mapped = gl.ColorRGBA(1.0, 1.0, 1.0, 0.05)
         m_segs[seg_idx - 1] = mapped
 
     return k_segs, m_segs
@@ -111,8 +115,11 @@ def levels_to_light_segments(
 
 # ---------- Main loop ----------
 async def main() -> None:
-    print("Discovering Govee lights…")
+    print("Rebuilding lights from cache (rediscover)…")
     lights = await gl.discover()
+    if not lights:
+        print("No saved devices. Run a discovery pass first in a separate script.")
+        return
 
     needed = ("kitchen", "mood")
     missing = [a for a in needed if a not in lights]
@@ -126,28 +133,11 @@ async def main() -> None:
     print(f"Using kitchen [{kitchen.address}] segs={kitchen.num_segments}")
     print(f"Using mood    [{mood.address}] segs={mood.num_segments}")
 
-    # --- Initialize lights to known state: ON, dim white, empty bar ---
-    INIT_COLOR = gl.Color(255, 255, 255)
-    INIT_BRIGHTNESS = 5  # very low
-
-    # Turn on and set global color/brightness
-    await asyncio.gather(
-        kitchen.on(),
-        mood.on(),
-    )
-    await asyncio.gather(
-        kitchen.set_color_and_brightness(INIT_COLOR, INIT_BRIGHTNESS, 1.0),
-        mood.set_color_and_brightness(INIT_COLOR, INIT_BRIGHTNESS, 1.0),
-    )
-
-    # Also push an initial "all-off" segments pattern so no residual colors show
+    # Clear any residuals to a known state: all segments off
     k_zero = [None] * kitchen.num_segments
     m_zero = [None] * mood.num_segments
-    await asyncio.gather(
-        kitchen.set_segments(k_zero),
-        mood.set_segments(m_zero),
-    )
-
+    await asyncio.gather(kitchen.on(), mood.on())
+    await asyncio.gather(kitchen.set_segments(k_zero), mood.set_segments(m_zero))
 
     total = kitchen.num_segments + mood.num_segments
     prev: List[float] = [0.0] * total
