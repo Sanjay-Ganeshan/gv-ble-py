@@ -7,6 +7,7 @@ import asyncio
 from typing import List, Optional, Tuple
 
 import goveelights as gl
+from light_view import LightView, LightViewMode, LightSpec
 from shared_level_ipc import attach, read_level, SHM_NAME
 
 # ---- Windows: Bleak/WinRT likes the Proactor loop
@@ -16,10 +17,14 @@ if sys.platform.startswith("win"):
     except Exception:
         pass
 
-# ---- Layout tuning ----
-VERTICAL_LEN = 5        # number of vertical segments we use (bottom->top)
+# ---- Layout / behavior ----
+VERTICAL_LEN = 5        # how many segments of each light to use (bottom->top)
 UPDATE_HZ = 15          # BLE update rate cap
 BACKGROUND_OFF = True   # unlit segments are None
+
+# Per-light orientation (if one stick is physically inverted, flip it)
+FLIP_KITCHEN = False
+FLIP_MOOD    = False
 
 # ---------- Color mapping (0..1 floats) ----------
 def lerp(a: float, b: float, t: float) -> float:
@@ -47,6 +52,10 @@ def segment_color_for_level(level01: float) -> Optional[gl.ColorRGBA]:
 
 # ---------- Vertical bar builder ----------
 def build_vertical_bar(level01: float, vlen: int) -> List[Optional[gl.ColorRGBA]]:
+    """
+    Bottom->top bar of length vlen with partial fill on the top segment.
+    Returns a list of size vlen.
+    """
     lvl = 0.0 if level01 < 0.0 else 1.0 if level01 > 1.0 else level01
     f = lvl * vlen
     full = int(f)
@@ -61,10 +70,11 @@ def build_vertical_bar(level01: float, vlen: int) -> List[Optional[gl.ColorRGBA]
             bar.append(gl.ColorRGBA(r, g, b, a))
         else:
             bar.append(None if BACKGROUND_OFF else gl.ColorRGBA(1.0, 1.0, 1.0, 0.05))
-    return bar  # bottom..top
+    return bar
 
+# ---------- Main ----------
 async def main() -> None:
-    # Attach shared memory (wait until producer creates it)
+    # Attach shared memory (wait for producer)
     shm = None
     while shm is None:
         try:
@@ -74,7 +84,7 @@ async def main() -> None:
             await asyncio.sleep(0.5)
     print(f"[ble] Attached shared memory: name={shm.name}")
 
-    # Only rediscover (fast)
+    # Rebuild lights quickly
     lights = await gl.rediscover()
     if not lights:
         print("[ble] No saved devices. Run a discovery pass in a separate script first.")
@@ -94,24 +104,28 @@ async def main() -> None:
     print(f"[ble] Using kitchen [{kitchen.address}] segs={kitchen.num_segments}")
     print(f"[ble] Using mood    [{mood.address}] segs={mood.num_segments}")
 
-    vk = min(VERTICAL_LEN, kitchen.num_segments)
-    vm = min(VERTICAL_LEN, mood.num_segments)
-
-    # Bottom->top indices (adjust if your physical mapping differs)
-    k_idx = [i for i in range(1, vk + 1)]   # kitchen: segments 1..vk
-    m_idx = [i for i in range(1, vm + 1)]   # mood:    segments 1..vm
-
+    # Power on & clear both lights first (everything off)
     await asyncio.gather(kitchen.on(), mood.on())
     await asyncio.gather(
-        kitchen.set_segments([None] * kitchen.num_segments),
-        mood.set_segments([None] * mood.num_segments),
+        kitchen.set_segments([]),  # your set_segments pads right with None
+        mood.set_segments([]),
+    )
+
+    # Compose a view: MIRROR of a VERTICAL_LEN bar across both lights
+    view = LightView(
+        [
+            LightSpec(kitchen, flip=FLIP_KITCHEN, use_len=VERTICAL_LEN),
+            LightSpec(mood,    flip=FLIP_MOOD,    use_len=VERTICAL_LEN),
+        ],
+        mode=LightViewMode.MIRROR,
+        mirror_len=VERTICAL_LEN,
     )
 
     min_dt = 1.0 / UPDATE_HZ
     last_send_t = 0.0
     last_seq = -1
 
-    print("[ble] Driving bars from mic… Ctrl+C to stop.")
+    print("[ble] Driving LightView (MIRROR) from mic… Ctrl+C to stop.")
     try:
         while True:
             lvl, seq, _t = read_level(shm)
@@ -122,21 +136,9 @@ async def main() -> None:
             last_seq = seq
             last_send_t = now
 
-            bar_k = build_vertical_bar(lvl, vk)  # [bottom..top]
-            bar_m = build_vertical_bar(lvl, vm)
-
-            segs_k: List[Optional[gl.ColorRGBA]] = [None] * kitchen.num_segments
-            segs_m: List[Optional[gl.ColorRGBA]] = [None] * mood.num_segments
-
-            for pos, seg_idx in enumerate(k_idx):
-                segs_k[seg_idx - 1] = bar_k[pos]
-            for pos, seg_idx in enumerate(m_idx):
-                segs_m[seg_idx - 1] = bar_m[pos]
-
-            await asyncio.gather(
-                kitchen.set_segments(segs_k),
-                mood.set_segments(segs_m),
-            )
+            # Build a single logical bar and let LightView mirror it to both lights
+            logical_bar = build_vertical_bar(lvl, VERTICAL_LEN)
+            await view.set_segments(logical_bar)
     except KeyboardInterrupt:
         print("\n[ble] stopping")
     finally:
